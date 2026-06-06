@@ -9,6 +9,12 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import puppeteer, { Browser, Page } from "puppeteer";
 import fetch from "node-fetch";
+import os from "os";
+import path from "path";
+
+// Persistent Chrome profile so the Woolworths login survives browser closes
+// and MCP server restarts. Log in once; the session is reused thereafter.
+const USER_DATA_DIR = path.join(os.homedir(), ".woolworths-mcp", "chrome-profile");
 
 // Cookie storage
 let sessionCookies: any[] = [];
@@ -199,6 +205,91 @@ const TOOLS: Tool[] = [
       required: ["stockcode", "quantity"],
     },
   },
+  {
+    name: "woolworths_get_lists",
+    description:
+      "Get the user's saved shopping lists (the 'My Lists' feature). Returns each list's name and ID. Requires an authenticated session (log in, then woolworths_get_cookies).",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "woolworths_get_list_items",
+    description:
+      "Get the products saved in a specific shopping list, by list ID (obtain IDs from woolworths_get_lists).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        listId: {
+          type: "string",
+          description: "The list ID to fetch items for",
+        },
+      },
+      required: ["listId"],
+    },
+  },
+  {
+    name: "woolworths_get_buy_again",
+    description:
+      "Get the user's 'Buy Again' / previously purchased products (the reorder list). Requires an authenticated session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageNumber: {
+          type: "number",
+          description: "Page number for pagination (default: 1)",
+          default: 1,
+        },
+        pageSize: {
+          type: "number",
+          description: "Number of results to return (default: 24)",
+          default: 24,
+        },
+        sortType: {
+          type: "string",
+          description:
+            "Sort order (e.g. Frequency, Name, LastPurchased). Default: Frequency",
+          default: "Frequency",
+        },
+      },
+    },
+  },
+  {
+    name: "woolworths_capture_requests",
+    description:
+      "Diagnostic: navigate the logged-in browser to a page and capture the XHR/fetch API requests it makes (URL, method, status). Use to discover undocumented endpoints, e.g. open the My Lists page to find the real lists endpoint.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "The page URL to open (e.g. https://www.woolworths.com.au/shop/myaccount/mylists)",
+        },
+        filter: {
+          type: "string",
+          description: "Only return request URLs containing this substring (default: empty = all xhr/fetch)",
+          default: "",
+        },
+        waitMs: {
+          type: "number",
+          description: "Extra time to wait for lazy XHRs after load, in ms (default: 4000)",
+          default: 4000,
+        },
+        captureBody: {
+          type: "boolean",
+          description: "Also capture each matching response body (truncated). Useful for reading IDs/shape. Default: false",
+          default: false,
+        },
+        maxBody: {
+          type: "number",
+          description: "Max characters of each response body to return (default: 4000)",
+          default: 4000,
+        },
+      },
+      required: ["url"],
+    },
+  },
 ];
 
 // Helper function to get cookie header string
@@ -260,6 +351,7 @@ async function handleOpenBrowser(args: any): Promise<any> {
 
   browser = await puppeteer.launch({
     headless,
+    userDataDir: USER_DATA_DIR,
     args: [
       "--no-sandbox",
       "--disable-setuid-sandbox",
@@ -299,6 +391,74 @@ async function handleNavigate(args: any): Promise<any> {
     success: true,
     url: currentPage.url(),
     title: await currentPage.title(),
+  };
+}
+
+async function handleCaptureRequests(args: any): Promise<any> {
+  if (!browser || !currentPage) {
+    throw new Error("Browser is not open. Use woolworths_open_browser first.");
+  }
+
+  const filter: string = args.filter ?? "";
+  const waitMs: number = args.waitMs ?? 4000;
+  const captureBody: boolean = args.captureBody ?? false;
+  const maxBody: number = args.maxBody ?? 4000;
+  const captured: {
+    method: string;
+    url: string;
+    status: number;
+    type: string;
+    body?: string | null;
+  }[] = [];
+  const bodyPromises: Promise<void>[] = [];
+
+  const listener = (response: any) => {
+    try {
+      const req = response.request();
+      const type = req.resourceType();
+      if (type !== "xhr" && type !== "fetch") return;
+      const url = response.url();
+      if (filter && !url.includes(filter)) return;
+      const entry = {
+        method: req.method(),
+        url,
+        status: response.status(),
+        type,
+      } as { method: string; url: string; status: number; type: string; body?: string | null };
+      captured.push(entry);
+      if (captureBody) {
+        bodyPromises.push(
+          response
+            .text()
+            .then((t: string) => {
+              entry.body = t.slice(0, maxBody);
+            })
+            .catch(() => {
+              entry.body = null;
+            })
+        );
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  currentPage.on("response", listener);
+  try {
+    await currentPage.goto(args.url, { waitUntil: "networkidle2" });
+    // Give lazy XHRs a chance to fire after initial network idle.
+    await new Promise((r) => setTimeout(r, waitMs));
+    await Promise.all(bodyPromises);
+  } finally {
+    currentPage.off("response", listener);
+  }
+
+  return {
+    success: true,
+    url: currentPage.url(),
+    title: await currentPage.title(),
+    count: captured.length,
+    requests: captured,
   };
 }
 
@@ -593,6 +753,135 @@ async function handleUpdateCartQuantity(args: any): Promise<any> {
   }
 }
 
+// Try a list of candidate GET endpoints, returning the first that succeeds.
+// Woolworths' exact paths for these features aren't publicly documented, so we
+// probe a few known URL conventions and report which one worked.
+async function tryGetEndpoints(
+  candidates: string[]
+): Promise<{ endpoint: string; data: any }> {
+  const errors: string[] = [];
+  for (const url of candidates) {
+    try {
+      const data = await makeWoolworthsRequest(url);
+      return { endpoint: url, data };
+    } catch (error: any) {
+      errors.push(`${url} -> ${String(error.message).slice(0, 160)}`);
+    }
+  }
+  throw new Error(`All candidate endpoints failed:\n${errors.join("\n")}`);
+}
+
+async function handleGetLists(args: any): Promise<any> {
+  // Confirmed via network capture of the logged-in /shop/mylists page.
+  const candidates = [
+    "https://www.woolworths.com.au/api/v3/ui/savedlists",
+  ];
+
+  try {
+    const { endpoint, data } = await tryGetEndpoints(candidates);
+    // Responses vary in shape; expose common containers plus the raw payload.
+    const lists =
+      data.SavedLists || data.savedLists || data.Lists || data.lists || data.Items || data;
+    return {
+      success: true,
+      endpointUsed: endpoint,
+      lists,
+    };
+  } catch (error: any) {
+    return {
+      success: false,
+      error: error.message,
+    };
+  }
+}
+
+async function handleGetListItems(args: any): Promise<any> {
+  const listId = encodeURIComponent(args.listId);
+
+  // The saved-lists summary lives at /api/v3/ui/savedlists; per-list items
+  // follow the same base. Probe the common sub-paths.
+  const candidates = [
+    `https://www.woolworths.com.au/api/v3/ui/savedlists/${listId}`,
+    `https://www.woolworths.com.au/api/v3/ui/savedlists/${listId}/items`,
+    `https://www.woolworths.com.au/api/v3/ui/savedlists/${listId}/products`,
+    `https://www.woolworths.com.au/apis/ui/savedlists/${listId}`,
+  ];
+
+  try {
+    const { endpoint, data } = await tryGetEndpoints(candidates);
+    // The savedlists API wraps payloads as { success, data: {...}, statusCode }.
+    const inner = data && data.data ? data.data : data;
+    const items =
+      inner.Items ||
+      inner.items ||
+      inner.Products ||
+      inner.products ||
+      inner.q ||
+      inner;
+    return {
+      success: true,
+      endpointUsed: endpoint,
+      listId: args.listId,
+      items,
+    };
+  } catch (error: any) {
+    return {
+      success: false,
+      error: error.message,
+    };
+  }
+}
+
+async function handleGetBuyAgain(args: any): Promise<any> {
+  const pageNumber = args.pageNumber ?? 1;
+  const pageSize = args.pageSize ?? 24;
+
+  // Confirmed via network capture of the logged-in /shop/mylists/reorder
+  // ("Buy Again") page. This is the personalised quick-reorder list.
+  const candidates = [
+    `https://www.woolworths.com.au/api/v3/ui/ProductRecommendation/ReorderItems/DAAS-QuickReorder?version=v2`,
+  ];
+
+  try {
+    const { endpoint, data } = await tryGetEndpoints(candidates);
+    const rawItems: any[] =
+      data.QuickReorderItems ||
+      data.Products ||
+      data.products ||
+      data.Items ||
+      (Array.isArray(data) ? data : []);
+
+    // Each item carries 70+ fields; return a compact view to stay within token
+    // limits. Page client-side since the endpoint returns the full list.
+    const start = (pageNumber - 1) * pageSize;
+    const products = rawItems.slice(start, start + pageSize).map((p) => ({
+      stockcode: p.Stockcode,
+      name: p.DisplayName || p.Name,
+      price: p.Price,
+      wasPrice: p.WasPrice,
+      packageSize: p.PackageSize,
+      cupString: p.CupString,
+      isOnSpecial: p.IsOnSpecial,
+      isAvailable: p.IsAvailable,
+    }));
+
+    return {
+      success: true,
+      endpointUsed: endpoint,
+      totalResults: rawItems.length,
+      pageNumber,
+      pageSize,
+      returned: products.length,
+      products,
+    };
+  } catch (error: any) {
+    return {
+      success: false,
+      error: error.message,
+    };
+  }
+}
+
 // Main server setup
 async function main() {
   const server = new Server(
@@ -632,6 +921,10 @@ async function main() {
           result = await handleGetCookies(args || {});
           break;
 
+        case "woolworths_capture_requests":
+          result = await handleCaptureRequests(args || {});
+          break;
+
         case "woolworths_close_browser":
           result = await handleCloseBrowser(args || {});
           break;
@@ -666,6 +959,18 @@ async function main() {
 
         case "woolworths_update_cart_quantity":
           result = await handleUpdateCartQuantity(args || {});
+          break;
+
+        case "woolworths_get_lists":
+          result = await handleGetLists(args || {});
+          break;
+
+        case "woolworths_get_list_items":
+          result = await handleGetListItems(args || {});
+          break;
+
+        case "woolworths_get_buy_again":
+          result = await handleGetBuyAgain(args || {});
           break;
 
         default:
